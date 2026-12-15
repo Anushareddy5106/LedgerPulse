@@ -29,18 +29,54 @@ safe to retry, and keeps its own books honest with a continuous reconciliation c
 - **Reconciliation.** A scheduled job checks that total debits equal total credits and that each
   stored balance equals the sum of its postings. It also expires holds that were never settled.
 
+## How a payment flows
+
+Each numbered step below is its own short database transaction. The provider call sits between
+two committed steps, so no lock is held while waiting on the network.
+
 ```mermaid
-flowchart LR
-  client[Client] -->|POST /v1/payments| api[API]
-  api --> svc[Payment service]
-  svc --> ledger[(Ledger - PostgreSQL)]
-  svc -->|authorize| psp[Mock provider]
-  psp -. signed webhook .-> api
-  ledger --> outbox[(Outbox)] --> relay[Relay] --> sink[Event publisher]
-  recon[Reconciliation job] --> ledger
+sequenceDiagram
+  autonumber
+  participant C as Client
+  participant S as Payment service
+  participant DB as PostgreSQL
+  participant P as Payment provider
+
+  C->>S: POST /v1/payments (Idempotency-Key)
+  S->>DB: Claim the key (replay or conflict if seen)
+  S->>DB: Hold: debit payer, credit PSP_SUSPENSE
+  S->>P: authorize (no DB lock held)
+  alt Captured
+    S->>DB: Settle: debit PSP_SUSPENSE, credit payee, write outbox event
+  else Declined
+    S->>DB: Reverse: return the hold to the payer, write outbox event
+  else Pending
+    S->>DB: Mark AUTHORIZED, keep the hold
+    P-->>S: Signed webhook (capture or fail) later
+    S->>DB: Settle or reverse, once per provider event
+  end
+  S->>DB: Mark the key completed
+  S-->>C: 201 with the payment
 ```
 
-Accounts are typed: `USER_WALLET`, `MERCHANT_PAYABLE`, `PSP_SUSPENSE`, `FEE_INCOME`.
+Payment status moves through a small state machine:
+
+```mermaid
+stateDiagram-v2
+  [*] --> PROCESSING: funds held
+  PROCESSING --> SUCCEEDED: captured
+  PROCESSING --> FAILED: declined
+  PROCESSING --> AUTHORIZED: provider pending
+  AUTHORIZED --> SUCCEEDED: capture webhook
+  AUTHORIZED --> FAILED: fail webhook or hold expired
+  SUCCEEDED --> PARTIALLY_REFUNDED: partial refund
+  SUCCEEDED --> REFUNDED: full refund
+  PARTIALLY_REFUNDED --> REFUNDED: remaining refunded
+```
+
+Money moves between typed accounts: `USER_WALLET`, `MERCHANT_PAYABLE`, `PSP_SUSPENSE` and
+`FEE_INCOME`. In the background, an outbox relay publishes the stored events, and a reconciliation
+job audits the ledger once a minute.
 
 ## Run it
 
